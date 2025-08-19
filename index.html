@@ -3,16 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Avocado Detector (YOLOv8n ONNX)</title>
+  <title>Avocado Detector</title>
   <style>
-    html,body{margin:0;padding:0;font-family:system-ui;}
-    #wrap{position:relative;max-width:100vw;}
-    video,canvas{width:100vw;height:auto;display:block;}
+    html,body{margin:0;padding:0;font-family:system-ui}
+    #wrap{position:relative;max-width:100vw}
+    video,canvas{width:100vw;height:auto;display:block}
     #btn{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);
-         padding:12px 16px;border-radius:12px;border:none;background:#0a7;
-         color:#fff;font-weight:600;}
-    #stats{position:fixed;top:8px;left:8px;background:#0008;color:#fff;
-           padding:6px 10px;border-radius:8px}
+         padding:12px 16px;border-radius:12px;border:none;background:#0a7;color:#fff;font-weight:600}
+    #stats{position:fixed;top:8px;left:8px;background:#0008;color:#fff;padding:6px 10px;border-radius:8px}
   </style>
 </head>
 <body>
@@ -23,13 +21,14 @@
   <div id="stats">loading…</div>
   <button id="btn">Start camera</button>
 
-  <!-- ONNX Runtime Web (CDN) -->
   <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
   <script>
-  const MODEL_URL = './assets/best.onnx';  // put your exported ONNX here
-  const INPUT_SIZE = 640;                  // must match export size
-  const CLASS_NAMES = ['avocado'];
-  const CONF_THRESH = 0.25, IOU_THRESH = 0.50;
+  // ==== adjust these if needed ====
+  const MODEL_URL = './assets/best.onnx';     // put your ONNX here
+  const INPUT_SIZE = 640;                      // must match export size
+  const CLASS_NAMES = ['avocado'];             // your classes
+  const SCORE_TH = 0.25;                       // confidence threshold
+  // =================================
 
   const video = document.getElementById('video');
   const canvas = document.getElementById('canvas');
@@ -37,35 +36,27 @@
   const btn = document.getElementById('btn');
   const stats = document.getElementById('stats');
 
-  // IoU + NMS
-  function iou(a,b){
-    const x1 = Math.max(a.x,b.x), y1 = Math.max(a.y,b.y);
-    const x2 = Math.min(a.x+a.w,b.x+b.w), y2 = Math.min(a.y+a.h,b.y+b.h);
-    const inter = Math.max(0,x2-x1) * Math.max(0,y2-y1);
-    const ua = a.w*a.h + b.w*b.h - inter;
-    return ua<=0 ? 0 : inter/ua;
-  }
-  function nms(boxes, thr){
-    boxes.sort((a,b)=>b.conf-a.conf);
-    const keep=[];
-    boxes.forEach(b=>{ if(!keep.some(k=>iou(k,b)>thr)) keep.push(b); });
-    return keep;
+  function makeOffscreen(w,h){
+    if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w,h);
+    const c = document.createElement('canvas'); c.width=w; c.height=h; c.style.display='none';
+    document.body.appendChild(c); return c;
   }
 
+  // Letterbox to INPUT_SIZE and return CHW float32 + mapping info
   function preprocess(video){
     const iw=video.videoWidth, ih=video.videoHeight;
     const scale = Math.min(INPUT_SIZE/iw, INPUT_SIZE/ih);
-    const nw = Math.round(iw*scale), nh=Math.round(ih*scale);
-    const dx=Math.floor((INPUT_SIZE-nw)/2), dy=Math.floor((INPUT_SIZE-nh)/2);
+    const nw = Math.round(iw*scale), nh = Math.round(ih*scale);
+    const dx = Math.floor((INPUT_SIZE-nw)/2), dy = Math.floor((INPUT_SIZE-nh)/2);
 
-    const off = new OffscreenCanvas(INPUT_SIZE, INPUT_SIZE);
+    const off = makeOffscreen(INPUT_SIZE, INPUT_SIZE);
     const octx = off.getContext('2d');
-    octx.fillStyle = 'black'; octx.fillRect(0,0,INPUT_SIZE,INPUT_SIZE);
-    octx.drawImage(video, 0,0,iw,ih, dx,dy,nw,nh);
+    octx.fillStyle='black'; octx.fillRect(0,0,INPUT_SIZE,INPUT_SIZE);
+    octx.drawImage(video,0,0,iw,ih, dx,dy,nw,nh);
 
     const img = octx.getImageData(0,0,INPUT_SIZE,INPUT_SIZE).data;
     const chw = new Float32Array(1*3*INPUT_SIZE*INPUT_SIZE);
-    for(let i=0, p=0; i<img.length; i+=4){
+    for (let i=0;i<img.length;i+=4){
       const r=img[i]/255, g=img[i+1]/255, b=img[i+2]/255;
       const idx = (i>>2);
       const x = idx % INPUT_SIZE, y = (idx / INPUT_SIZE) | 0;
@@ -74,82 +65,79 @@
       chw[INPUT_SIZE*INPUT_SIZE + base] = g;
       chw[2*INPUT_SIZE*INPUT_SIZE + base] = b;
     }
-    return {data: chw, dx, dy, scale};
+    return {data: chw, scale, dx, dy};
   }
 
-  function postprocess(out, meta, fw, fh){
-    let tensor = out;
-    if (tensor.dims.length === 3 && tensor.dims[1] > tensor.dims[2]) {
-      // transpose [1, C, N] -> [1, N, C]
-      const N = tensor.dims[2], C = tensor.dims[1];
-      const src = tensor.data;
-      const trans = new Float32Array(N*C);
-      for(let c=0;c<C;c++) for(let n=0;n<N;n++) trans[n*C+c] = src[c*N+n];
-      tensor = {data: trans, dims: [1,N,C]};
-    }
-    const data = tensor.data; const N=tensor.dims[1], C=tensor.dims[2];
-    const boxes=[];
-    for(let i=0;i<N;i++){
-      const off=i*C;
-      const x=data[off+0], y=data[off+1], w=data[off+2], h=data[off+3];
-      let best=0, cls=0;
-      for(let c=4;c<C;c++){ const v=data[off+c]; if(v>best){best=v; cls=c-4;} }
-      if(best<CONF_THRESH) continue;
-      const cx=(x - meta.dx)/meta.scale, cy=(y - meta.dy)/meta.scale;
-      const ww=w/meta.scale, hh=h/meta.scale;
-      boxes.push({x: cx-ww/2, y: cy-hh/2, w: ww, h: hh, conf: best, cls});
-    }
-    const kept = nms(boxes, IOU_THRESH).map(b=>{
-      b.x=Math.max(0,Math.min(fw-b.w,b.x));
-      b.y=Math.max(0,Math.min(fh-b.h,b.y));
-      return b;
-    });
-    return kept;
+  // Map xyxy from letterboxed space back to camera pixels
+  function unletterbox(x1,y1,x2,y2, meta, fw, fh){
+    const mx1 = (x1 - meta.dx) / meta.scale;
+    const my1 = (y1 - meta.dy) / meta.scale;
+    const mx2 = (x2 - meta.dx) / meta.scale;
+    const my2 = (y2 - meta.dy) / meta.scale;
+    const x = Math.max(0, Math.min(fw, mx1));
+    const y = Math.max(0, Math.min(fh, my1));
+    const w = Math.max(0, Math.min(fw, mx2) - x);
+    const h = Math.max(0, Math.min(fh, my2) - y);
+    return {x,y,w,h};
   }
 
-  async function main(){
-    // Init model (prefer WebGPU if available)
-    const providers = [];
-    if ('gpu' in navigator) providers.push('webgpu');
-    providers.push('wasm');
+  (async () => {
+    // Load model (prefer WebGPU if available)
+    const providers = ('gpu' in navigator) ? ['webgpu','wasm'] : ['wasm'];
     const session = await ort.InferenceSession.create(MODEL_URL, {
-      executionProviders: providers,
-      graphOptimizationLevel: 'all'
+      executionProviders: providers, graphOptimizationLevel: 'all'
     });
-    stats.innerText = 'Model loaded. Tap "Start camera".';
+    stats.textContent = 'Model loaded. Tap "Start camera".';
 
     btn.onclick = async () => {
       btn.disabled = true;
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const stream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'environment' }, audio:false });
       video.srcObject = stream;
       await video.play();
+
+      // Canvas **pixel** size must equal the video frame size
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
+
       requestAnimationFrame(loop);
     };
 
     async function loop(){
-      const t = performance.now();
+      const t0 = performance.now();
       const meta = preprocess(video);
       const input = new ort.Tensor('float32', meta.data, [1,3,INPUT_SIZE,INPUT_SIZE]);
-      const outMap = await session.run({images: input});
-      const out = outMap[Object.keys(outMap)[0]];
-      const boxes = postprocess(out, meta, canvas.width, canvas.height);
 
-      ctx.drawImage(video,0,0,canvas.width,canvas.height);
-      ctx.lineWidth=2; ctx.font='16px system-ui';
-      boxes.forEach(b=>{
-        ctx.strokeStyle='#00FF88'; ctx.fillStyle='#00FF88';
-        ctx.strokeRect(b.x,b.y,b.w,b.h);
-        const label=`${CLASS_NAMES[b.cls]||'obj'} ${(b.conf*100).toFixed(0)}%`;
-        ctx.fillText(label, b.x+4, Math.max(14,b.y-4));
-      });
-      const dt = (performance.now()-t).toFixed(1);
-      stats.innerText = `${boxes.length} boxes | ${providers[0]} | ${dt} ms`;
+      // With nms=True export, output is typically [1, N, 6]: x1,y1,x2,y2,score,class
+      const outMap = await session.run({images: input});
+      const key = Object.keys(outMap)[0];
+      const det = outMap[key];
+      const data = det.data;
+      const N = (det.dims.length === 3) ? det.dims[1] : Math.floor(data.length/6);
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.lineWidth = 2; ctx.font = '16px system-ui';
+      ctx.fillStyle = '#00FF88'; ctx.strokeStyle = '#00FF88';
+
+      let shown = 0;
+      for (let i=0;i<N;i++){
+        const o = i*6;
+        const x1=data[o+0], y1=data[o+1], x2=data[o+2], y2=data[o+3];
+        const score=data[o+4]; const cls=(data[o+5]|0);
+        if (!isFinite(score) || score < SCORE_TH) continue;
+
+        const b = unletterbox(x1,y1,x2,y2, meta, canvas.width, canvas.height);
+        if (b.w<=0 || b.h<=0) continue;
+
+        ctx.strokeRect(b.x, b.y, b.w, b.h);
+        const label = `${CLASS_NAMES[cls]||'obj'} ${(score*100).toFixed(0)}%`;
+        ctx.fillText(label, b.x+4, Math.max(14, b.y-4));
+        shown++;
+      }
+      const dt = (performance.now()-t0).toFixed(1);
+      stats.textContent = `${providers[0]} • ${shown} boxes • ${dt} ms`;
       requestAnimationFrame(loop);
     }
-  }
-  main();
+  })();
   </script>
 </body>
 </html>
